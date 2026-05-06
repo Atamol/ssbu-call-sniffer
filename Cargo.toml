@@ -1,0 +1,24 @@
+[package]
+name = "ssbu-call-sniffer"
+version = "0.1.0"
+edition = "2021"
+
+# cargo skyline build --release  -> writes ssbu_call_sniffer.nro
+# drop into atmosphere/contents/01006A800016E000/exefs/subsdk9 etc
+
+[package.metadata.skyline]
+titleid = "01006A800016E000"
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+skyline = { git = "https://github.com/ultimate-research/skyline-rs.git" }
+rtrb = "0.3.3"
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+lto = true
