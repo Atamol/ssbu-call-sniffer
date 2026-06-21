@@ -13,6 +13,7 @@ const RING_CAP: usize = 65536;
 const LOG_DIR: &str = "sd:/atmosphere/contents/01006A800016E000";
 const LOG_PREFIX: &str = "call_sniffer";
 const ROTATE_BYTES: u64 = 32 * 1024 * 1024;
+const STACK_DEPTH: usize = 32;
 
 // text base. subtracted from absolute LR to get module-relative offset matching atamol-research funcs CSV
 static TEXT_BASE: AtomicU64 = AtomicU64::new(0);
@@ -25,6 +26,7 @@ pub struct Entry {
     pub ts_us: u64,
     pub func_id: u64,
     pub lr: u64,          // X30 at entry. 0 for exit / when caller is unknown
+    pub stack: [u64; STACK_DEPTH],   // FP-walked return addresses (offset relative to text base)
     pub tid: u32,
     pub kind: u8,         // 0 = enter, 1 = exit
     pub args: [u64; 8],
@@ -91,16 +93,30 @@ fn flush_segment(seq: u32, buf: &str, warned: &mut bool) -> u64 {
     }
 }
 
+#[allow(dead_code)]
 #[inline(always)]
 pub fn log_enter(func_id: u64, lr_abs: u64, args: [u64; 8]) {
     let base = TEXT_BASE.load(Ordering::Relaxed);
     let lr = if lr_abs > base { lr_abs - base } else { lr_abs };
     let n = HIT_COUNT.fetch_add(1, Ordering::Relaxed);
-    // log milestones at 1, 100, 1000, then every 10000
     if n == 0 || n == 99 || n == 999 || (n + 1) % 10000 == 0 {
         println!("[call-sniffer] hooks fired: {}", n + 1);
     }
-    push(Entry { ts_us: now_us(), func_id, lr, tid: thread_id(), kind: 0, args });
+    push(Entry { ts_us: now_us(), func_id, lr, stack: [0; STACK_DEPTH], tid: thread_id(), kind: 0, args });
+}
+
+// like log_enter but also walks the FP chain to capture the call stack at this moment.
+// FP arg = X29 at hook entry. cheap (~1us extra) and gives a snapshot of every active frame
+#[inline(always)]
+pub fn log_enter_walk(func_id: u64, lr_abs: u64, fp_abs: u64, args: [u64; 8]) {
+    let base = TEXT_BASE.load(Ordering::Relaxed);
+    let lr = if lr_abs > base { lr_abs - base } else { lr_abs };
+    let n = HIT_COUNT.fetch_add(1, Ordering::Relaxed);
+    if n == 0 || n == 99 || n == 999 || (n + 1) % 10000 == 0 {
+        println!("[call-sniffer] hooks fired: {}", n + 1);
+    }
+    let stack = walk_stack(fp_abs, base);
+    push(Entry { ts_us: now_us(), func_id, lr, stack, tid: thread_id(), kind: 0, args });
 }
 
 #[allow(dead_code)]
@@ -108,7 +124,27 @@ pub fn log_enter(func_id: u64, lr_abs: u64, args: [u64; 8]) {
 pub fn log_exit(func_id: u64, ret: u64) {
     let mut a = [0u64; 8];
     a[0] = ret;
-    push(Entry { ts_us: now_us(), func_id, lr: 0, tid: thread_id(), kind: 1, args: a });
+    push(Entry { ts_us: now_us(), func_id, lr: 0, stack: [0; STACK_DEPTH], tid: thread_id(), kind: 1, args: a });
+}
+
+// walk the AAPCS64 FP chain. each frame stores prev FP at [fp] and saved LR at [fp+8].
+// returns offsets relative to text_base. bails on null / misaligned / out-of-range entries
+#[inline]
+fn walk_stack(fp_start: u64, base: u64) -> [u64; STACK_DEPTH] {
+    let mut out = [0u64; STACK_DEPTH];
+    let mut fp = fp_start;
+    // loose upper bound for cross2 text. real size is ~58MB, this leaves headroom for any module
+    let text_end = base.saturating_add(0x1_0000_0000);
+    for slot in out.iter_mut() {
+        if fp == 0 || fp & 7 != 0 { break; }
+        let saved_lr = unsafe { *((fp + 8) as *const u64) };
+        if saved_lr < base || saved_lr >= text_end { break; }
+        *slot = saved_lr - base;
+        let next = unsafe { *(fp as *const u64) };
+        if next <= fp { break; }   // FP must move toward higher addresses, otherwise corrupt
+        fp = next;
+    }
+    out
 }
 
 fn push(e: Entry) {
@@ -148,11 +184,16 @@ fn format_entry_into(buf: &mut String, e: &Entry) {
     if e.kind == 0 {
         let _ = write!(
             buf,
-            "{},{},{:#x},{:#x},E,{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}\n",
+            "{},{},{:#x},{:#x},E,{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x},{:#x}",
             e.ts_us, e.tid, e.func_id, e.lr,
             e.args[0], e.args[1], e.args[2], e.args[3],
             e.args[4], e.args[5], e.args[6], e.args[7]
         );
+        // append stack frames as additional comma fields. trailing zeros mean "end"
+        for f in e.stack.iter() {
+            let _ = write!(buf, ",{:#x}", f);
+        }
+        buf.push('\n');
     } else {
         let _ = write!(buf, "{},{},{:#x},0,X,{:#x}\n", e.ts_us, e.tid, e.func_id, e.args[0]);
     }
