@@ -6,6 +6,7 @@ import sys
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 ATAMOL_RESEARCH_FUNCS = os.path.normpath(os.path.join(ROOT, "..", "ssbu-atamol-research", "funcs", "funcs_all.csv"))
 ATAMOL_RESEARCH_HASH40 = os.path.normpath(os.path.join(ROOT, "..", "ssbu-atamol-research", "tables", "hash40_loads.csv"))
+ATAMOL_RESEARCH_SYMBOLS = os.path.normpath(os.path.join(ROOT, "..", "ssbu-atamol-research", "tables", "symbols.csv"))
 
 
 def norm_offset(s):
@@ -120,7 +121,33 @@ def build_range_index(catalog):
     return items
 
 
-def find_enclosing(ranges, addr):
+def load_symbol_offsets():
+    # full symbol catalog for approximate range lookup. funcs_all only covers ~449 xref-walked
+    # functions so most LRs miss it. symbols.csv has 87k entries but no size, so each offset is
+    # treated as a boundary and ranges are approximated as (offset[i], offset[i+1])
+    if not os.path.isfile(ATAMOL_RESEARCH_SYMBOLS):
+        return []
+    items = []
+    with open(ATAMOL_RESEARCH_SYMBOLS, "r", encoding="utf-8") as f:
+        for row in csv.DictReader(f):
+            if (row.get("Is Function") or "").strip() != "1":
+                continue
+            off = norm_offset(row.get("Offset") or row.get("Address"))
+            if off is None:
+                continue
+            name = (row.get("Demangled") or row.get("Name") or "").strip()
+            items.append((off, name))
+    items.sort()
+    uniq = []
+    last = -1
+    for off, name in items:
+        if off != last:
+            uniq.append((off, name))
+            last = off
+    return uniq
+
+
+def find_enclosing(ranges, sym_offsets, addr):
     lo, hi = 0, len(ranges)
     while lo < hi:
         mid = (lo + hi) // 2
@@ -132,7 +159,20 @@ def find_enclosing(ranges, addr):
         else:
             offset = addr - start
             return "{}+0x{:x}".format(name or "FUN_{:x}".format(start), offset)
-    return ""
+    # fallback: find largest symbol offset <= addr
+    if not sym_offsets:
+        return ""
+    lo, hi = 0, len(sym_offsets)
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if sym_offsets[mid][0] <= addr:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo == 0:
+        return ""
+    base, name = sym_offsets[lo - 1]
+    return "{}+0x{:x}".format(name or "FUN_{:x}".format(base), addr - base)
 
 
 def could_be_hash40(v):
@@ -163,23 +203,36 @@ def main():
 
     catalog = load_catalogs()
     ranges = build_range_index(catalog)
+    sym_offsets = load_symbol_offsets()
     hash40_labels = load_hash40_labels()
-    print("# catalog={} entries, ranges={} intervals, hash40 labels={}".format(
-        len(catalog), len(ranges), len(hash40_labels)), file=sys.stderr)
+    print("# catalog={} entries, ranges={} intervals, sym fallback={}, hash40 labels={}".format(
+        len(catalog), len(ranges), len(sym_offsets), len(hash40_labels)), file=sys.stderr)
 
     w = csv.writer(sys.stdout, lineterminator="\n")
     w.writerow(["ts_us", "tid", "func_id", "kind", "name", "src", "called_from", "arg_hints",
                 "x0_or_ret", "x1", "x2", "x3", "x4", "x5", "x6", "x7",
+                "stack_chain",
                 "callers_static", "callees_static", "strings"])
 
-    for path in sys.argv[1:]:
+    # expand glob patterns ourselves so PowerShell users don't need to
+    paths = []
+    for arg in sys.argv[1:]:
+        if any(c in arg for c in "*?["):
+            paths.extend(sorted(glob.glob(arg)))
+        else:
+            paths.append(arg)
+    if not paths:
+        print("no logs matched", file=sys.stderr)
+        sys.exit(1)
+
+    for path in paths:
         with open(path, "r", encoding="utf-8") as f:
             for line in f:
                 parts = line.rstrip("\n").split(",")
                 if len(parts) < 5:
                     continue
                 ts, tid, fid_str, lr_str, kind = parts[0], parts[1], parts[2], parts[3], parts[4]
-                args = parts[5:]
+                tail = parts[5:]
                 fid = norm_offset(fid_str)
                 meta = catalog.get(fid, {}) if fid is not None else {}
                 name = meta.get("name", "")
@@ -189,12 +242,24 @@ def main():
                 strings = meta.get("strings", "")
                 lr_val = norm_offset(lr_str) or 0
                 caller_pc = lr_val - 4 if lr_val > 0 else 0
-                called_from = find_enclosing(ranges, caller_pc) if caller_pc else ""
+                called_from = find_enclosing(ranges, sym_offsets, caller_pc) if caller_pc else ""
                 if kind == "E":
-                    arg_hints = annotate_args(args[:8], hash40_labels)
-                    w.writerow([ts, tid, fid_str, kind, name, src, called_from, arg_hints] + args[:8] + [callers, callees, strings])
+                    args = tail[:8]
+                    stack = tail[8:16]   # up to 8 frames after the args
+                    arg_hints = annotate_args(args, hash40_labels)
+                    # resolve each non-zero frame to "name+offset", join with ' < '
+                    resolved = []
+                    for s in stack:
+                        v = norm_offset(s)
+                        if v is None or v == 0:
+                            continue
+                        loc = find_enclosing(ranges, sym_offsets, v - 4)
+                        if loc:
+                            resolved.append(loc)
+                    chain_str = " < ".join(resolved)
+                    w.writerow([ts, tid, fid_str, kind, name, src, called_from, arg_hints] + args + [chain_str, callers, callees, strings])
                 else:
-                    w.writerow([ts, tid, fid_str, kind, name, src, "", "", args[0], "", "", "", "", "", "", "", callers, callees, strings])
+                    w.writerow([ts, tid, fid_str, kind, name, src, "", "", tail[0], "", "", "", "", "", "", "", "", callers, callees, strings])
 
 
 if __name__ == "__main__":
