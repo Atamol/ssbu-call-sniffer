@@ -1,15 +1,10 @@
-# Delete all call_sniffer_*.log from Switch
-# sentinel is preserved by default. use -WithSentinel to also remove it
+# Delete all call_sniffer_*.log from Switch (trigger is left alone)
 
-param(
-    [string]$IP,
-    [switch]$WithSentinel
-)
+param([string]$IP)
 
 $FTP_PORT = 5000
 $REMOTE_DIR = "/atmosphere/contents/01006A800016E000"
 $LOG_PREFIX = "call_sniffer"
-$SENTINEL = "${REMOTE_DIR}/call_sniffer.enable"
 
 if (-not $IP) {
     $f = "$env:USERPROFILE\.switch\ip_addr.txt"
@@ -45,8 +40,6 @@ foreach ($line in ($listing -split "`r?`n")) {
     $name = $parts[-1]
     if ($name -match "^${LOG_PREFIX}.*\.log$") { $paths += "${REMOTE_DIR}/${name}" }
 }
-
-if ($WithSentinel) { $paths += $SENTINEL }
 
 if ($paths.Count -eq 0) {
     Write-Host "nothing to delete" -ForegroundColor Yellow

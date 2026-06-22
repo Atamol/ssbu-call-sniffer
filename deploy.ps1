@@ -1,6 +1,6 @@
 param(
     [string]$IP,
-    [switch]$KeepLogs       # by default deploy wipes old logs since the catalog likely changed
+    [switch]$Keep       # by default deploy wipes old logs since the catalog likely changed
 )
 
 $FTP_PORT = 5000
@@ -9,7 +9,7 @@ $NRO = "target/aarch64-skyline-switch/release/libssbu_call_sniffer.nro"
 $REMOTE_NRO = "${REMOTE_DIR}/romfs/skyline/plugins/libssbu_call_sniffer.nro"
 $DISABLED_NRO = $REMOTE_NRO -replace '/plugins/', '/disabled_plugins/'
 $LOG_PREFIX = "call_sniffer"
-$SENTINEL = "${REMOTE_DIR}/call_sniffer.enable"
+$TRIGGER = "${REMOTE_DIR}/call_sniffer.enable"
 
 if (-not $IP) {
     $f = "$env:USERPROFILE\.switch\ip_addr.txt"
@@ -62,11 +62,11 @@ if ($LASTEXITCODE -ne 0) {
     exit 1
 }
 
-if (-not $KeepLogs) {
-    Write-Host "cleaning old Switch logs and sentinel..." -ForegroundColor Yellow
+if (-not $Keep) {
+    Write-Host "cleaning old Switch logs and trigger..." -ForegroundColor Yellow
     $listing = & curl.exe @(Curl-Args @("-s", "ftp://${IP}:${FTP_PORT}${REMOTE_DIR}/", "--ftp-pasv")) 2>$null
     $LASTEXITCODE = 0
-    $paths = @($SENTINEL)
+    $paths = @($TRIGGER)
     foreach ($line in ($listing -split "`r?`n")) {
         if (-not ($line -match "^-")) { continue }
         $parts = $line -split '\s+'
