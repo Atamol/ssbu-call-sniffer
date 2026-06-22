@@ -5,7 +5,7 @@
 スマブラSPの関数呼び出しを動的に解析するMod．
 
 関連プロジェクト:
-- [ssbu-atamol-research](https://github.com/Atamol/ssbu-atamol-research): 静的解析DB．hook一覧はここから生成
+- [ssbu-atamol-research](https://github.com/Atamol/ssbu-atamol-research): 静的解析DB．フック一覧はここから生成
 - [ssbu-socket-sniffer](https://github.com/Atamol/ssbu-socket-sniffer): ソケット監視・チート対策Mod
 
 ## 操作
@@ -13,27 +13,28 @@
 `~/.switch/{ip_addr,ftp_auth}.txt` から接続情報を読む．
 
 ```powershell
-.\deploy.ps1                # build + 上書き + 古いログとsentinel削除
-.\deploy.ps1 -KeepLogs      # ログを残す (catalog変わるとfunc_idずれる)
+.\deploy.ps1                # ビルド + 上書き + 古いログとトリガー削除
+.\deploy.ps1 -Keep          # ログを残す (catalogが変わるとfunc_idがずれる)
 
 .\fetch.ps1                 # call_sniffer_*.log取得 + Switch側削除
 .\fetch.ps1 -Keep           # Switch側を残す
 
-.\clean.ps1                 # ログ削除 (sentinel残す)
-.\clean.ps1 -WithSentinel   # sentinelも削除
+.\clean.ps1                 # ログ削除 (トリガーは残す)
 
-.\enable.ps1                # sentinel置く → hook installトリガ
-.\disable.ps1               # sentinel削除
+.\enable.ps1                # トリガーを置く → フックを入れる
+.\disable.ps1               # トリガー削除
 ```
 
-deferred install: NROロード時はhookを入れず, sentinel `call_sniffer.enable` を待機．早期スレッド (NetSystem等) と書き換えタイミングが衝突するとundefined instructionで死ぬので, タイトル画面到達後に `enable` する．
+ネットワーク系の関数を広くフックしているので，call-snifferを重ねるとゲームがクラッシュすることがある．競合するModは事前にオフにしておく．
+
+遅延インストール: NROロード時はフックを入れず，トリガー `call_sniffer.enable` を待つ．早期スレッド (NetSystem等) と書き換えタイミングが衝突するとundefined instructionで落ちるので，タイトル画面まで進んでから `enable` する．
 
 サイクル:
 
 ```powershell
-.\deploy.ps1     # build + デプロイ
+.\deploy.ps1     # ビルド + デプロイ
                  # ゲーム再起動 (listenで text base 確認)
-.\enable.ps1     # listenで flag detected + 14 hook install
+.\enable.ps1     # listenに trigger detected が出てフックが入る
                  # 試合
 .\fetch.ps1      # 試合間に回収
 .\enable.ps1     # 再装填
@@ -47,9 +48,9 @@ deferred install: NROロード時はhookを入れず, sentinel `call_sniffer.ena
 
 CSV: `ts_us, tid, func_id, lr, kind (E/X), x0..x7 or ret`
 
-`lr` = X30 (関数entry時の戻り先) = **呼び出し元アドレス**．Ghidraが追えない間接呼び出し (vtable, function pointer, hash40 dispatch) はこれで取る．exitは `lr=0`．
+`lr` = X30 (関数の入口での戻り先) = **呼び出し元アドレス**．Ghidraが追えない間接呼び出し (vtable，関数ポインタ，hash40 dispatch) はこれで取る．exitは `lr=0`．
 
-decode:
+デコード:
 
 ```bash
 python scripts/decode_log.py call_sniffer_*.log > decoded.csv
@@ -58,7 +59,7 @@ python scripts/decode_log.py call_sniffer_*.log > decoded.csv
 `../ssbu-atamol-research/`があればfuncs_all.csv (449関数) とhash40_loads.csv (10K+ラベル) を自動で参照．以下を出力:
 
 - `name`: 関数名
-- `called_from`: LRから解決した「呼び出し元関数+offset」(動的xrefの本体)
+- `called_from`: LRから割り出した「呼び出し元関数+offset」(= 動的xref)
 - `arg_hints`: 引数値がhash40なら識別子. 例 `x0=color_correction;x1=wait_shield_data`
 - `callers_static`/`callees_static`/`strings`: atamol-researchから
 
@@ -79,23 +80,23 @@ callee_offset, callee_name, caller_offset, caller_name, runtime_count, kind
 
 `kind`:
 - `direct`: 静的Callersに既にある
-- `indirect_likely`: Ghidraで発見できないxref，動的解析の主成果
+- `indirect_likely`: Ghidraが見つけられないxref，動的解析の狙いはこれ
 - `out_of_module`: cross2外 (大体system code)
 
-## hookの追加・更新
+## フックの追加・更新
 
 ```bash
 cd ../ssbu-atamol-research
-python scripts/generate_hooks.py all --top=14 --max-size=2000
-# 複数カテゴリ: connect，session，nex などを並べる (offsetでglobal dedup)
+python scripts/generate_hooks.py all --top=13 --max-size=2000
+# 複数カテゴリ: connect，session，nex などを並べる (offsetで重複除去)
 ```
 
-デフォルトは inline hook (4byte atomic, race-safe). 関数entry時のX0..X7とLRをInlineCtxから取る．戻り値は取れない．
+デフォルトはinline hook (4byte atomic, race-safe). 関数の入口でX0..X7とLRをInlineCtxから取る．戻り値は取れない．
 
 オプション:
 - `--max-size=N` バイト数上限
-- `--min-refs=N` incoming refs下限 (default 0)
-- `--replace` prologue全書換 (20byte, enter+exit+ret取れるがhot pathで死ぬ. LRも取れない). 既知関数の深掘り用
+- `--min-refs=N` incoming refsの下限 (default 0)
+- `--replace` prologue全書換 (20byte, enter+exit+ret取れるがhot pathで落ちる. LRも取れない). 既知関数の深掘り用
 
 `src/hooks/<category>.rs`が生成される．`src/hooks/mod.rs`のinstall()に`<category>::install();`を手動追加．関数名はatamol-researchの`Suggested Name`/`External Names`から解決されて`hook_sendrmcmessage`のようになる．
 
@@ -103,14 +104,20 @@ python scripts/generate_hooks.py all --top=14 --max-size=2000
 
 ```bash
 python scripts/generate_hooks.py hash40 --top=20
+# 高頻度発火対策でsamplingも併用
+python scripts/generate_hooks.py hash40 --top=20 --sample-after=32 --sample-every=64
 ```
 
-`hash40_loads.csv` (1,915関数 × 10,765 load) からLua bindのdispatcherやstate machineなどの関数を選ぶ仮想カテゴリ．発火頻度が高いのでオンライン中はdisableにした方が良い．
+`hash40_loads.csv` (1,915関数 × 10,765 load) からLua bindのdispatcherやstate machineなどの関数を選ぶ仮想カテゴリ．試合中のLuaで頻繁に発火する．
+
+NEX認証中は走らないのでオンラインでも使える．2パターン:
+- 認証後に入れる: トリガー無しでログイン・マッチメイキングを抜けて，試合に入ってから `.\enable.ps1`
+- 起動時に入れてsampling: `--sample-every=N` でフック毎のログ・CPU負荷を1/Nに減らす
 
 ## 注意
 
-- skyline hookの実用上限は200〜500
-- 1 hook ~16μsのオーバヘッド．hot pathで踏むとフレームドロップが起きることがある
-- ring満杯で古いエントリがドロップされることがある (CAP=65536)
-- prologue replaceはhot path関数，SIMD・float引数の関数でクラッシュすることがある
-- hook 30個超で認証がTOする場合がある (エラー`2306-0502`など)
+- skyline フックの実用上限は200〜500
+- フック1個あたり ~16μs のオーバーヘッド．hot pathで踏むとフレームドロップが起きることがある
+- リングが満杯になると古いエントリがドロップされる (CAP=65536)
+- prologue全書換はhot path関数やSIMD・float引数の関数でクラッシュすることがある
+- フック30個超で認証がタイムアウトする場合がある (エラー`2306-0502`など)

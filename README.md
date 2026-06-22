@@ -13,18 +13,19 @@ Related projects:
 Reads connection info from `~/.switch/{ip_addr,ftp_auth}.txt`.
 
 ```powershell
-.\deploy.ps1                # build + upload + wipe old logs and sentinel
-.\deploy.ps1 -KeepLogs      # keep old logs (catalog change shifts func_id, not recommended)
+.\deploy.ps1                # build + upload + wipe old logs and trigger
+.\deploy.ps1 -Keep          # keep old logs (catalog change shifts func_id, not recommended)
 
 .\fetch.ps1                 # pull call_sniffer_*.log + delete from Switch
 .\fetch.ps1 -Keep           # leave them on Switch
 
-.\clean.ps1                 # delete logs (sentinel kept)
-.\clean.ps1 -WithSentinel   # delete sentinel too
+.\clean.ps1                 # delete logs (trigger kept)
 
-.\enable.ps1                # touch sentinel, triggers hook install
-.\disable.ps1               # delete sentinel
+.\enable.ps1                # touch trigger, triggers hook install
+.\disable.ps1               # delete trigger
 ```
+
+Other latency / rollback mods hook the same network functions. Installing call-sniffer on top of them hangs the game during install. Toggle conflicting mods off (e.g. via a Switch-side mod manager) before research sessions and turn them back on for normal play. To minimize ban risk, test on a low-rate account with self-destructs or with friends.
 
 deferred install: hooks aren't installed when the NRO loads, the plugin waits for `call_sniffer.enable` instead. this avoids racing early threads (NetSystem etc) that would otherwise read mid-patch and die with undefined instruction. trigger from a stable state like the title screen.
 
@@ -33,7 +34,7 @@ Cycle:
 ```powershell
 .\deploy.ps1     # build + deploy
                  # restart the game (check text base in listen)
-.\enable.ps1     # listen shows flag detected + 14 hook install
+.\enable.ps1     # listen shows trigger detected + hook install
                  # play
 .\fetch.ps1      # collect between matches
 .\enable.ps1     # rearm
@@ -86,7 +87,7 @@ callee_offset, callee_name, caller_offset, caller_name, runtime_count, kind
 
 ```bash
 cd ../ssbu-atamol-research
-python scripts/generate_hooks.py all --top=14 --max-size=2000
+python scripts/generate_hooks.py all --top=13 --max-size=2000
 # multiple categories: connect session nex (offset is dedup'd globally)
 ```
 
@@ -99,13 +100,19 @@ Options:
 
 `src/hooks/<category>.rs` is generated. Add `<category>::install();` to `src/hooks/mod.rs` install() manually. Function names come from atamol-research's `Suggested Name`/`External Names`, producing idents like `hook_sendrmcmessage`.
 
-## hash40 mode (offline only)
+## hash40 mode
 
 ```bash
 python scripts/generate_hooks.py hash40 --top=20
+# heavy logging: add sampling to keep volume / overhead down
+python scripts/generate_hooks.py hash40 --top=20 --sample-after=32 --sample-every=64
 ```
 
-Picks heavy hash40 loaders from `hash40_loads.csv` (1,915 functions, 10,765 loads). Mostly Lua bind dispatchers and state machines. They fire too often, so keep them disabled while online matchmaking is in progress.
+Picks heavy hash40 loaders from `hash40_loads.csv` (1,915 functions, 10,765 loads). Mostly Lua bind dispatchers and state machines, which fire constantly during in-match Lua.
+
+These don't run during NEX auth, so online play works. Two patterns:
+- defer install until after auth: keep trigger absent through login + matchmaking, then `.\enable.ps1` once in the match
+- install at boot with sampling: `--sample-every=N` cuts per-hook log/CPU cost by Nx (still records every distinct hash40 value over a few minutes of play)
 
 ## Limits
 
