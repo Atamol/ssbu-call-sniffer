@@ -1,4 +1,8 @@
 target/
 Cargo.lock
+
 call_sniffer_*.log
 decoded.csv
+
+src/hooks/batch_*.rs
+call_sniffer_funcs_*.csv
